@@ -2274,8 +2274,10 @@ version = "0.1.0"
 dependencies = [
  "inkwell",
  "vaffle",
+ "volar-ir",
  "volar-ir-common",
  "volar-ir-opt",
+ "volar-ir-passes",
  "volar-lir",
  "volar-llvm-constchain",
  "volar-vaffle-target",
@@ -3397,6 +3399,10 @@ version = "0.1.0"
 
 [[patch.unused]]
 name = "os-unix-wasi"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "os-win32-wasi"
 version = "0.1.0"
 
 [[patch.unused]]

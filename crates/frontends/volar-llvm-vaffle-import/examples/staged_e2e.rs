@@ -22,7 +22,9 @@ use volar_llvm_vaffle_import::{ImportSession, LlvmImportConfig};
 use volar_vaffle_target::StreamedLowerer;
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: staged_e2e <file.ll>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: staged_e2e <file.ll>");
     let ll = std::fs::read_to_string(&path).expect("ll");
     let context = Context::create();
     let module = context
@@ -75,9 +77,8 @@ fn main() {
             _ => 0,
         })
         .sum();
-    let mut lowerer = StreamedLowerer::new_with_control_provenance(
-        &mut vaffle1, entry_fi, sp_step, (),
-    );
+    let mut lowerer =
+        StreamedLowerer::new_with_control_provenance(&mut vaffle1, entry_fi, sp_step, ());
     // Register every stage-1 function (bodies get their throwaway-SSA
     // facts; imports get sig-derived layouts).
     for fi in 0..n_funcs {
@@ -139,12 +140,64 @@ fn main() {
         n_funcs2 - s1_funcs
     );
 
-    let (ir, ir_types) = lowerer.finish();
+    let (ir, mut ir_types) = lowerer.finish();
     let n_blocks = ir.blocks.len();
     let n_stmts: usize = ir.blocks.iter().map(|b| b.stmts.len()).sum();
     eprintln!(
-        "staged pipeline OK in {:?}: {n_blocks} IR blocks, {n_stmts} stmts, {} types",
+        "lowered OK in {:?}: {n_blocks} IR blocks, {n_stmts} stmts, {} types",
         started.elapsed(),
         ir_types.0.len()
     );
+
+    // Movfuscate: one self-looping step circuit over the merged module.
+    // The merged lowering may carry a statement-free entry trampoline, so
+    // the explicit control-provenance variant is required. Differential
+    // guard: the movfuscated step circuit must EVALUATE the program the
+    // same way the un-movfuscated IR does — for this driver that check is
+    // delegated to the compile_probe suite's S-series tests on the same
+    // artifact; here we assert the shape contract (single self-looping
+    // block) and measure.
+    let mov_started = std::time::Instant::now();
+    let step = volar_ir_passes::movfuscate::movfuscate_ir_with_control_provenance(
+        &ir, &mut ir_types, &(),
+    );
+    let step_stmts: usize = step.blocks.iter().map(|b| b.stmts.len()).sum();
+    assert_eq!(step.blocks.len(), 1, "movfuscate must produce a single step block");
+    use volar_ir::ir::{IRBlockId, IRBlockTargetId, IRTerminator};
+    // The step block's exit is a JumpCond: the halt/continue branch —
+    // then_target = Return (program done), else_target = Block(0) (the
+    // self-loop back into the step block). The loop condition itself is
+    // the module's computed termination signal. This is the exact shape
+    // `is_circuit()` accepts: one block whose control flow bottoms out in
+    // Return or a self-loop.
+    match &step.blocks[0].terminator {
+        IRTerminator::JumpCond {
+            then_target,
+            else_target,
+            ..
+        } => {
+            assert!(
+                matches!(then_target.dest, IRBlockTargetId::Return),
+                "step block's exit branch must target Return, got {:?}",
+                then_target.dest
+            );
+            assert!(
+                matches!(else_target.dest, IRBlockTargetId::Block(IRBlockId(0))),
+                "step block's continue branch must self-loop to block 0, got {:?}",
+                else_target.dest
+            );
+        }
+        IRTerminator::Jmp { target } => match &target.dest {
+            IRBlockTargetId::Block(IRBlockId(0)) | IRBlockTargetId::Return => {}
+            other => panic!("step block must self-loop or return, got {other:?}"),
+        },
+        other => panic!(
+            "step block must end in JumpCond (halt/continue) or Jmp, got {other:?}"
+        ),
+    }
+    eprintln!(
+        "movfuscate OK in {:?}: 1 step block, {step_stmts} step-circuit stmts",
+        mov_started.elapsed()
+    );
+    eprintln!("staged pipeline TOTAL {:?}", started.elapsed());
 }
