@@ -631,83 +631,101 @@ fn import_module_with_config_attempt<'ctx>(
         config.bulk_memory,
         config.table_dispatch,
     );
-    importer.set_data_layout(inkwell::targets::TargetData::create(
-        &llvm_module.get_data_layout().as_str().to_string_lossy(),
-    ));
-    importer.tainted_word = std::rc::Rc::new(std::cell::RefCell::new(tainted.clone()));
-    let tainted_out = importer.tainted_word.clone();
-    let result: IResult<Module> = (|| {
-        importer.validate_configured_external_symbols(llvm_module)?;
-        // Eagerly assign every module global its `StorageId` before walking any
-        // function body, so `dispatch_read`/`dispatch_write` (runtime
-        // storage-identity dispatch for a pointer whose provenance isn't
-        // statically resolvable) always sees the complete, stable candidate set
-        // -- never just whichever globals happened to be referenced by earlier
-        // functions' own direct loads/stores/GEPs.
-        importer.register_all_globals(llvm_module)?;
-        importer.collect_fnptr_candidates(llvm_module);
-        let mut worklist: Vec<(FunctionValue<'ctx>, Vec<Prov>)> = Vec::new();
-        for &name in entries {
-            let f = llvm_module.get_function(name).ok_or_else(|| {
-                ImportError::Unsupported(format!("entry function `{name}` does not exist"))
-            })?;
-            // Entry functions have no caller: their pointer parameters carry no
-            // static provenance (empty vector, never seeded).
-            importer.func_id(f, &[])?;
-            worklist.push((f, Vec::new()));
+    importer.import_stage(llvm_module, entries, tainted)
+}
+/// A persistent multi-bitcode import session: one `Importer` (and therefore
+/// one contiguous FuncId/StorageId/SigId space) across per-bitcode import
+/// stages. Each [`Self::import_stage`] walks ONE LLVM module's entry set to
+/// fixpoint; cross-module calls resolve through a name-keyed symbol table
+/// filled by earlier stages (a name imported twice re-uses the earlier
+/// FuncId — no duplicate body). Each stage yields the accumulated-so-far
+/// [`Module`] via [`Self::take_module`] — clone the accumulation out while
+/// the session's intern tables stay put, so a stage's module can be
+/// lowered and dropped before the next stage imports (peak RSS is the
+/// caller's choice of residency, not the whole LTO graph at once).
+pub struct ImportSession<'ctx> {
+    importer: Option<Importer<'ctx>>,
+    config: LlvmImportConfig,
+    /// Word-freeze taints accumulated across stages (see
+    /// [`import_module_with_config`]'s fixpoint); later stages inherit
+    /// earlier stages' interprocedural evidence.
+    tainted: std::collections::HashSet<StorageId>,
+    /// Names exported by earlier stages: a cross-bitcode call to one of
+    /// these resolves to the earlier FuncId instead of importing a body.
+    symbol_table: std::collections::BTreeMap<String, FuncId>,
+}
+
+impl<'ctx> Default for ImportSession<'ctx> {
+    fn default() -> Self {
+        Self::new(LlvmImportConfig::default())
+    }
+}
+
+impl<'ctx> ImportSession<'ctx> {
+    pub fn new(config: LlvmImportConfig) -> Self {
+        Self {
+            importer: None,
+            config,
+            tainted: Default::default(),
+            symbol_table: Default::default(),
         }
-        let mut done: std::collections::HashSet<(PointerValue<'ctx>, Vec<Prov>)> =
-            Default::default();
-        let mut imported_count = 0usize;
-        while let Some((f, prov)) = worklist.pop() {
-            let key = (f.as_global_value().as_pointer_value(), prov.clone());
-            if done.contains(&key) {
-                continue;
-            }
-            done.insert(key);
-            if std::env::var("VLVI_IMPORT_NEXT").is_ok() {
-                eprintln!("next: {}", f.get_name().to_string_lossy());
-            }
-            let before = importer.total_values();
-            let called = importer.import_function(f, &prov)?;
-            worklist.extend(called);
-            imported_count += 1;
-            if std::env::var("VLVI_IMPORT_PROGRESS").is_ok() {
-                eprintln!(
-                    "import: #{imported_count} {} (worklist {}, values {})",
-                    f.get_name().to_string_lossy(),
-                    worklist.len(),
-                    importer.total_values() - before
-                );
-            }
-            let _ = before;
+    }
+
+    /// Import `entries` (plus everything they call) from `llvm_module`
+    /// into the session. FuncIds stay stable across stages: the underlying
+    /// `Importer` persists, so a later stage's cross-bitcode call to a
+    /// name imported by an earlier stage resolves to the earlier stage's
+    /// FuncId (no duplicate body, no re-interned signature). The returned
+    /// module is this stage's accumulation snapshot — drop it after
+    /// lowering; the session continues appending.
+    pub fn import(
+        &mut self,
+        llvm_module: &LlvmModule<'ctx>,
+        entries: &[&str],
+    ) -> IResult<Module> {
+        // Lazily create the underlying importer: the session's config
+        // (resolved once, here — including env force-enables) drives every
+        // stage. The pointer width is validated per stage below.
+        if self.importer.is_none() {
+            let pointer_width = pointer_width_from_layout(llvm_module, self.config.clone())?;
+            self.importer = Some(Importer::new(
+                pointer_width,
+                self.config.externals.clone(),
+                self.config.circuit_helpers,
+                self.config.max_dispatch_candidates,
+                self.config.lower_reachable_unreachable_to_zeros,
+                self.config.bulk_memory,
+                self.config.table_dispatch,
+            ));
         }
-        let mut module = importer.finish();
-        // vaffle_ssa's SP seeding needs at least one real value per non-entry
-        // body (provenance to clone); trivial trap/stub functions at -O0
-        // otherwise assemble with zero values. A single unused Const in the
-        // entry block satisfies that invariant harmlessly.
-        let bit_tid = module.types.bit();
-        for f in module.funcs.iter_mut() {
-            if let FuncDecl::Body(body) = f
-                && body.values.is_empty()
+        let module = {
+            let importer = self.importer.as_mut().expect("session importer");
+            // Taints persist in the session: later stages inherit earlier
+            // stages' interprocedural word-alignment evidence.
+            let (module, taints) = match importer.import_stage(llvm_module, entries, &self.tainted)
             {
-                let vid = ValueId(body.values.len());
-                body.values.push(Node::new(
-                    Value::Op(Stmt::Const(Constant { hi: 0, lo: 0 }, bit_tid)),
-                    (),
-                    None,
-                ));
-                if let Some(entry) = body.blocks.get_mut(body.entry.0) {
-                    entry.stmts.push(vid);
-                }
-            }
+                Ok(m) => m,
+                Err((e, _t)) => return Err(e),
+            };
+            self.tainted = taints;
+            module
+        };
+        // Record this stage's exports so later stages link to them.
+        for (name, fid) in &module.exports {
+            self.symbol_table.insert(name.clone(), *fid);
         }
         Ok(module)
-    })();
-    match result {
-        Ok(module) => Ok((module, tainted_out.borrow().clone())),
-        Err(e) => Err((e, tainted_out.borrow().clone())),
+    }
+
+    /// The session's accumulated functions as an owned Module snapshot.
+    /// The session's intern tables are untouched: the next stage appends
+    /// after this snapshot's FuncIds. (Snapshot = clone; see the struct
+    /// doc for the RSS rationale.)
+    pub fn take_module(&mut self) -> Module {
+        self.importer
+            .as_mut()
+            .expect("session importer")
+            .finish()
     }
 }
 
@@ -1163,7 +1181,7 @@ impl<'ctx> Importer<'ctx> {
                     let Some(args) = args_opt else {
                         continue;
                     };
-                    let Some(&arg) = args.get((*idx)) else {
+                    let Some(&arg) = args.get(*idx) else {
                         return None;
                     };
                     let this = self.resolve_const_bit(fctx, arg, depth + 1)?;
@@ -1293,16 +1311,124 @@ impl<'ctx> Importer<'ctx> {
         Ok(())
     }
 
-    fn finish(self) -> Module {
+    /// Snapshot of the accumulated module WITHOUT consuming the importer:
+    /// the multi-bitcode session calls this per stage (the session's
+    /// intern tables keep accumulating; FuncIds stay stable).
+    fn finish(&mut self) -> Module {
         Module {
             pointer_width: self.pointer_width,
-            types: self.types,
-            oracles: self.oracles,
-            actions: self.actions,
-            funcs: self.funcs,
-            sigs: self.sigs,
-            exports: self.exports,
-            pre_init: self.pre_init,
+            types: self.types.clone(),
+            oracles: self.oracles.clone(),
+            actions: self.actions.clone(),
+            funcs: self.funcs.clone(),
+            sigs: self.sigs.clone(),
+            exports: self.exports.clone(),
+            pre_init: self.pre_init.clone(),
+        }
+    }
+
+    /// Validate configured externals + register this stage module's
+    /// globals/candidates, then drain the entries' transitive callees into
+    /// this importer's CUMULATIVE FuncId/StorageId space. Returns the
+    /// accumulated-so-far module (this stage's functions appended after
+    /// earlier stages'). The single-shot import path builds a fresh
+    /// Importer and calls this once; the multi-bitcode session calls it
+    /// once per bitcode with one long-lived Importer, so cross-stage
+    /// calls resolve to earlier stages' FuncIds via the accumulated
+    /// `exports`/`sig_of`/`func_ids` tables.
+    ///
+    /// Word-freeze taints: seeded by the caller (the session persists
+    /// them across stages; the single-shot path starts empty); violations
+    /// found this stage come back in the payload for the fixpoint loop.
+    fn import_stage(
+        &mut self,
+        llvm_module: &LlvmModule<'ctx>,
+        entries: &[&str],
+        tainted_seed: &std::collections::HashSet<StorageId>,
+    ) -> Result<
+        (Module, std::collections::HashSet<StorageId>),
+        (ImportError, std::collections::HashSet<StorageId>),
+    > {
+        self.set_data_layout(inkwell::targets::TargetData::create(
+            &llvm_module.get_data_layout().as_str().to_string_lossy(),
+        ));
+        self.tainted_word = std::rc::Rc::new(std::cell::RefCell::new(tainted_seed.clone()));
+        let tainted_out = self.tainted_word.clone();
+        let result: IResult<Module> = (|| {
+            self.validate_configured_external_symbols(llvm_module)?;
+            // Per-stage eager global registration: every module's globals
+            // get their StorageIds before any body of that stage is
+            // walked, so dispatch_read/dispatch_write see a stable
+            // candidate set. Already-registered globals (an earlier
+            // stage's) are skipped by register_all_globals' contains_key
+            // guard.
+            self.register_all_globals(llvm_module)?;
+            self.collect_fnptr_candidates(llvm_module);
+            let mut worklist: Vec<(FunctionValue<'ctx>, Vec<Prov>)> = Vec::new();
+            for &name in entries {
+                let f = llvm_module.get_function(name).ok_or_else(|| {
+                    ImportError::Unsupported(format!(
+                        "entry function `{name}` does not exist"
+                    ))
+                })?;
+                // Entry functions have no caller: their pointer parameters
+                // carry no static provenance (empty vector, never seeded).
+                self.func_id(f, &[])?;
+                worklist.push((f, Vec::new()));
+            }
+            let mut done: std::collections::HashSet<(PointerValue<'ctx>, Vec<Prov>)> =
+                Default::default();
+            let mut imported_count = 0usize;
+            while let Some((f, prov)) = worklist.pop() {
+                let key = (f.as_global_value().as_pointer_value(), prov.clone());
+                if done.contains(&key) {
+                    continue;
+                }
+                done.insert(key);
+                if std::env::var("VLVI_IMPORT_NEXT").is_ok() {
+                    eprintln!("next: {}", f.get_name().to_string_lossy());
+                }
+                let before = self.total_values();
+                let called = self.import_function(f, &prov)?;
+                worklist.extend(called);
+                imported_count += 1;
+                if std::env::var("VLVI_IMPORT_PROGRESS").is_ok() {
+                    eprintln!(
+                        "import: #{imported_count} {} (worklist {}, values {})",
+                        f.get_name().to_string_lossy(),
+                        worklist.len(),
+                        self.total_values() - before
+                    );
+                }
+                let _ = before;
+            }
+            let mut module = self.finish();
+            // vaffle_ssa's SP seeding needs at least one real value per
+            // non-entry body (provenance to clone); trivial trap/stub
+            // functions at -O0 otherwise assemble with zero values. A
+            // single unused Const in the entry block satisfies that
+            // invariant harmlessly.
+            let bit_tid = module.types.bit();
+            for f in module.funcs.iter_mut() {
+                if let FuncDecl::Body(body) = f
+                    && body.values.is_empty()
+                {
+                    let vid = ValueId(body.values.len());
+                    body.values.push(Node::new(
+                        Value::Op(Stmt::Const(Constant { hi: 0, lo: 0 }, bit_tid)),
+                        (),
+                        None,
+                    ));
+                    if let Some(entry) = body.blocks.get_mut(body.entry.0) {
+                        entry.stmts.push(vid);
+                    }
+                }
+            }
+            Ok(module)
+        })();
+        match result {
+            Ok(module) => Ok((module, tainted_out.borrow().clone())),
+            Err(e) => Err((e, tainted_out.borrow().clone())),
         }
     }
 
@@ -7412,7 +7538,7 @@ impl<'ctx> Importer<'ctx> {
         // bits come from the load's cache (a dispatch over the table
         // storage returns exactly the encodings stored, so the selector's
         // equality keys below are consistent by construction).
-        let callee_ref = unsafe { LLVMGetOperand(instr.as_value_ref(), (n_ops - 1)) };
+        let callee_ref = unsafe { LLVMGetOperand(instr.as_value_ref(), n_ops - 1) };
         let callee_val = unsafe { BasicValueEnum::new(callee_ref) };
         let callee_bits = self.value_bits(fctx, callee_val)?;
         // Argument conversions land in the pre-split block.
@@ -7469,7 +7595,7 @@ impl<'ctx> Importer<'ctx> {
                 .map(|b| c.bc_const((n >> b) & 1 != 0))
                 .collect()
         };
-        for (_case_i, cand) in candidates.iter().enumerate() {
+        for cand in candidates.iter() {
             let cand_bits = self.ptr_value_bits(fctx, cur, *cand)?;
             let callee_fn = unsafe { FunctionValue::new(cand.as_value_ref()) };
             let Some(callee_fn) = callee_fn else {
