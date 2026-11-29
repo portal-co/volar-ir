@@ -585,7 +585,12 @@ pub fn import_module_with_config<'ctx>(
     // so the loop terminates. Attempts that make no progress return the
     // original error.
     let mut tainted: std::collections::HashSet<StorageId> = Default::default();
-    const MAX_WORD_FREEZE_PASSES: usize = 4;
+    // Pass cap: each pass taints at least one new storage or returns the
+    // error unchanged, so N passes suffice for N violators; storages are
+    // bounded by the module, making the loop terminating regardless.
+    // (revm wasm32 fat-LTO has 4+ unaligned violators: [81, 506, 512,
+    // 522] — the old cap of 4 fired before convergence.)
+    const MAX_WORD_FREEZE_PASSES: usize = 64;
     for pass in 0..MAX_WORD_FREEZE_PASSES {
         match import_module_with_config_attempt(llvm_module, entries, config.clone(), &tainted) {
             Ok((module, _)) => return Ok(module),
@@ -726,6 +731,63 @@ impl<'ctx> ImportSession<'ctx> {
             .as_mut()
             .expect("session importer")
             .finish()
+    }
+
+    /// [`Self::import`] wrapped in the word-freeze fixpoint: a stage
+    /// whose import fails on an unaligned word-celled access retries
+    /// with the grown taint set (the same fixpoint as the single-shot
+    /// [`import_module_with_config`]). The session's taint set persists
+    /// across stages, so the retry count counts only THIS stage's new
+    /// violators.
+    pub fn import_with_word_freeze(
+        &mut self,
+        llvm_module: &LlvmModule<'ctx>,
+        entries: &[&str],
+    ) -> IResult<Module> {
+        // Lazily create the underlying importer (same as import).
+        if self.importer.is_none() {
+            let pointer_width = pointer_width_from_layout(llvm_module, self.config.clone())?;
+            self.importer = Some(Importer::new(
+                pointer_width,
+                self.config.externals.clone(),
+                self.config.circuit_helpers,
+                self.config.max_dispatch_candidates,
+                self.config.lower_reachable_unreachable_to_zeros,
+                self.config.bulk_memory,
+                self.config.table_dispatch,
+            ));
+        }
+        // Pass cap: monotone growth + bounded storages make the loop
+        // terminate; this counts only THIS stage's retries.
+        const MAX_WORD_FREEZE_PASSES: usize = 64;
+        for pass in 0..MAX_WORD_FREEZE_PASSES {
+            let importer = self.importer.as_mut().expect("session importer");
+            match importer.import_stage(llvm_module, entries, &self.tainted) {
+                Ok((module, taints)) => {
+                    self.tainted = taints;
+                    for (name, fid) in &module.exports {
+                        self.symbol_table.insert(name.clone(), *fid);
+                    }
+                    return Ok(module);
+                }
+                Err((e, new_taints)) => {
+                    let grew = new_taints.len() > self.tainted.len();
+                    self.tainted = new_taints;
+                    if !grew || !e.is_word_violation() {
+                        return Err(e);
+                    }
+                    if pass + 1 == MAX_WORD_FREEZE_PASSES {
+                        let mut ids: Vec<u32> = self.tainted.iter().map(|s| s.0).collect();
+                        ids.sort_unstable();
+                        return Err(ImportError::Unsupported(format!(
+                            "word-cell freeze did not converge in \
+                             {MAX_WORD_FREEZE_PASSES} passes (tainted: {ids:?})"
+                        )));
+                    }
+                }
+            }
+        }
+        unreachable!("fixpoint loop always returns")
     }
 }
 
