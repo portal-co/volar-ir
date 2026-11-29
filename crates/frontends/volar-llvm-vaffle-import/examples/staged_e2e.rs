@@ -1,0 +1,150 @@
+//! End-to-end staged revm → Steel path:
+//!
+//! ```text
+//! LLVM (fat-LTO module)
+//!   └─ ImportSession::import_with_word_freeze   (staged import; per-stage
+//!        │                                        word-freeze fixpoint)
+//!        ├─ volar_ir_opt::vaffle::fold_vaffle_module   (trim BEFORE IR)
+//!        └─ StreamedLowerer::register/feed             (lower as stages
+//!             │                                          arrive; one IR module)
+//!             └─ finish → IRBlocks (ONE module — call edges work)
+//! ```
+//!
+//! Stage 1 imports the entry (`revm_run`); stage 2 imports everything
+//! else reachable (the entry's transitive callees re-walked resolve to
+//! stage-1 FuncIds). Each stage's VAFFLE is folded and fed into the
+//! streamed lowerer, then dropped — peak RSS holds one stage's VAFFLE
+//! plus the growing IR output.
+
+use inkwell::context::Context;
+use inkwell::memory_buffer::MemoryBuffer;
+use volar_llvm_vaffle_import::{ImportSession, LlvmImportConfig};
+use volar_vaffle_target::StreamedLowerer;
+
+fn main() {
+    let path = std::env::args().nth(1).expect("usage: staged_e2e <file.ll>");
+    let ll = std::fs::read_to_string(&path).expect("ll");
+    let context = Context::create();
+    let module = context
+        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
+            ll.as_bytes(),
+            "revm.ll",
+        ))
+        .expect("LLVM IR parses");
+    let started = std::time::Instant::now();
+    let config = LlvmImportConfig::default()
+        .with_max_dispatch_candidates(1024)
+        .with_reachable_unreachable_zeros()
+        .with_circuit_helpers(volar_llvm_vaffle_import::CircuitHelperMode::Extract);
+
+    let mut session = ImportSession::new(config);
+
+    // Stage 1: the entry function only. Its VAFFLE lowers into the
+    // streamed IR immediately (folded first), then drops.
+    let mut vaffle1 = match session.import_with_word_freeze(&module, &["revm_run"]) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("stage-1 import FAILED: {e:?}");
+            std::process::exit(1);
+        }
+    };
+    let entry_fi = vaffle1
+        .funcs
+        .iter()
+        .position(|f| matches!(f, vaffle::FuncDecl::Body(_)))
+        .unwrap_or(0);
+    let n_funcs = vaffle1.funcs.len();
+    // Module-uniform SP step, generous (covers any single function's
+    // SSA'd value count with headroom; the streamed contract requires it
+    // exceed every function's frame size).
+    let sp_step: u128 = 1 << 24;
+    // The streamed lowerer borrows the VAFFLE module for its lifetime —
+    // feed stages into it as they arrive, finish once. Snapshot the
+    // body/import flags BEFORE the borrow (the module mutates underneath:
+    // fed bodies become placeholders).
+    let is_body: Vec<bool> = vaffle1
+        .funcs
+        .iter()
+        .map(|f| matches!(f, vaffle::FuncDecl::Body(_)))
+        .collect();
+    let s1_values: usize = vaffle1
+        .funcs
+        .iter()
+        .map(|f| match f {
+            vaffle::FuncDecl::Body(b) => b.values.len(),
+            _ => 0,
+        })
+        .sum();
+    let mut lowerer = StreamedLowerer::new_with_control_provenance(
+        &mut vaffle1, entry_fi, sp_step, (),
+    );
+    // Register every stage-1 function (bodies get their throwaway-SSA
+    // facts; imports get sig-derived layouts).
+    for fi in 0..n_funcs {
+        if is_body[fi] {
+            lowerer.register_body(fi);
+        } else {
+            lowerer.register_import(fi);
+        }
+    }
+    lowerer.emit_scaffold();
+    for fi in 0..n_funcs {
+        if is_body[fi] {
+            lowerer.feed(fi);
+        }
+    }
+    let s1_funcs = n_funcs;
+    eprintln!("stage 1: {s1_funcs} funcs, {s1_values} vaffle values (lowered)");
+
+    // Stage 2: everything else reachable. The session's symbol table
+    // resolves stage-1 names to stage-1 FuncIds; new bodies append.
+    let mut vaffle2 = match session.import_with_word_freeze(&module, &["revm_run"]) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("stage-2 import FAILED: {e:?}");
+            std::process::exit(1);
+        }
+    };
+    let n_funcs2 = vaffle2.funcs.len();
+    // Fold the new stage's bodies (trim before IR) — fold_vaffle_module
+    // runs over the whole accumulated module, which is fine: earlier
+    // stages' bodies are already lowered into IR and dropped, so the fold
+    // only touches the live tail.
+    let changed = volar_ir_opt::vaffle::fold_vaffle_module(&mut vaffle2);
+    let is_body2: Vec<bool> = vaffle2
+        .funcs
+        .iter()
+        .map(|f| matches!(f, vaffle::FuncDecl::Body(_)))
+        .collect();
+    // NOTE: stage 2 returns the FULL accumulation (stage 1's funcs at the
+    // head). Register + feed only the tail (funcs past s1_funcs) — the
+    // head's layouts are already registered and its bodies already lower-
+    // ed into the streamed IR.
+    for fi in s1_funcs..n_funcs2 {
+        if is_body2[fi] {
+            lowerer.register_body(fi);
+        } else {
+            lowerer.register_import(fi);
+        }
+    }
+    let mut fed = 0usize;
+    for fi in s1_funcs..n_funcs2 {
+        if is_body2[fi] {
+            lowerer.feed(fi);
+            fed += 1;
+        }
+    }
+    eprintln!(
+        "stage 2: {} new funcs (of {n_funcs2}), folded={changed}, fed={fed}",
+        n_funcs2 - s1_funcs
+    );
+
+    let (ir, ir_types) = lowerer.finish();
+    let n_blocks = ir.blocks.len();
+    let n_stmts: usize = ir.blocks.iter().map(|b| b.stmts.len()).sum();
+    eprintln!(
+        "staged pipeline OK in {:?}: {n_blocks} IR blocks, {n_stmts} stmts, {} types",
+        started.elapsed(),
+        ir_types.0.len()
+    );
+}
