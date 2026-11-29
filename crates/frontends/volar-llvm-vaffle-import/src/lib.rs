@@ -683,11 +683,7 @@ impl<'ctx> ImportSession<'ctx> {
     /// FuncId (no duplicate body, no re-interned signature). The returned
     /// module is this stage's accumulation snapshot — drop it after
     /// lowering; the session continues appending.
-    pub fn import(
-        &mut self,
-        llvm_module: &LlvmModule<'ctx>,
-        entries: &[&str],
-    ) -> IResult<Module> {
+    pub fn import(&mut self, llvm_module: &LlvmModule<'ctx>, entries: &[&str]) -> IResult<Module> {
         // Lazily create the underlying importer: the session's config
         // (resolved once, here — including env force-enables) drives every
         // stage. The pointer width is validated per stage below.
@@ -727,10 +723,7 @@ impl<'ctx> ImportSession<'ctx> {
     /// after this snapshot's FuncIds. (Snapshot = clone; see the struct
     /// doc for the RSS rationale.)
     pub fn take_module(&mut self) -> Module {
-        self.importer
-            .as_mut()
-            .expect("session importer")
-            .finish()
+        self.importer.as_mut().expect("session importer").finish()
     }
 
     /// [`Self::import`] wrapped in the word-freeze fixpoint: a stage
@@ -1429,9 +1422,7 @@ impl<'ctx> Importer<'ctx> {
             let mut worklist: Vec<(FunctionValue<'ctx>, Vec<Prov>)> = Vec::new();
             for &name in entries {
                 let f = llvm_module.get_function(name).ok_or_else(|| {
-                    ImportError::Unsupported(format!(
-                        "entry function `{name}` does not exist"
-                    ))
+                    ImportError::Unsupported(format!("entry function `{name}` does not exist"))
                 })?;
                 // Entry functions have no caller: their pointer parameters
                 // carry no static provenance (empty vector, never seeded).

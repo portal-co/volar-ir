@@ -90,7 +90,9 @@ impl rkyv::Archive for SigId {
         // SAFETY: the generated archived newtype is repr(C), contains exactly
         // one initialized portable scalar, and has no padding.
         unsafe {
-            out.write_unchecked(ArchivedSigId(rkyv::primitive::ArchivedUsize::from_native((self.0) as _)))
+            out.write_unchecked(ArchivedSigId(rkyv::primitive::ArchivedUsize::from_native(
+                (self.0) as _,
+            )))
         }
     }
 }
@@ -103,9 +105,7 @@ impl<S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S> for SigId {
 }
 
 #[cfg(feature = "rkyv")]
-impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<SigId, D>
-    for ArchivedSigId
-{
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<SigId, D> for ArchivedSigId {
     fn deserialize(&self, _: &mut D) -> Result<SigId, D::Error> {
         Ok(SigId(self.0.to_native() as usize))
     }
@@ -133,7 +133,9 @@ impl rkyv::Archive for FuncId {
         // SAFETY: the generated archived newtype is repr(C), contains exactly
         // one initialized portable scalar, and has no padding.
         unsafe {
-            out.write_unchecked(ArchivedFuncId(rkyv::primitive::ArchivedUsize::from_native((self.0) as _)))
+            out.write_unchecked(ArchivedFuncId(rkyv::primitive::ArchivedUsize::from_native(
+                (self.0) as _,
+            )))
         }
     }
 }
@@ -146,9 +148,7 @@ impl<S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S> for FuncId {
 }
 
 #[cfg(feature = "rkyv")]
-impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<FuncId, D>
-    for ArchivedFuncId
-{
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<FuncId, D> for ArchivedFuncId {
     fn deserialize(&self, _: &mut D) -> Result<FuncId, D::Error> {
         Ok(FuncId(self.0.to_native() as usize))
     }
@@ -176,7 +176,9 @@ impl rkyv::Archive for BlockId {
         // SAFETY: the generated archived newtype is repr(C), contains exactly
         // one initialized portable scalar, and has no padding.
         unsafe {
-            out.write_unchecked(ArchivedBlockId(rkyv::primitive::ArchivedUsize::from_native((self.0) as _)))
+            out.write_unchecked(ArchivedBlockId(
+                rkyv::primitive::ArchivedUsize::from_native((self.0) as _),
+            ))
         }
     }
 }
@@ -189,9 +191,7 @@ impl<S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S> for BlockId {
 }
 
 #[cfg(feature = "rkyv")]
-impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<BlockId, D>
-    for ArchivedBlockId
-{
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<BlockId, D> for ArchivedBlockId {
     fn deserialize(&self, _: &mut D) -> Result<BlockId, D::Error> {
         Ok(BlockId(self.0.to_native() as usize))
     }
@@ -219,7 +219,9 @@ impl rkyv::Archive for ValueId {
         // SAFETY: the generated archived newtype is repr(C), contains exactly
         // one initialized portable scalar, and has no padding.
         unsafe {
-            out.write_unchecked(ArchivedValueId(rkyv::primitive::ArchivedUsize::from_native((self.0) as _)))
+            out.write_unchecked(ArchivedValueId(
+                rkyv::primitive::ArchivedUsize::from_native((self.0) as _),
+            ))
         }
     }
 }
@@ -232,9 +234,7 @@ impl<S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S> for ValueId {
 }
 
 #[cfg(feature = "rkyv")]
-impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<ValueId, D>
-    for ArchivedValueId
-{
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<ValueId, D> for ArchivedValueId {
     fn deserialize(&self, _: &mut D) -> Result<ValueId, D::Error> {
         Ok(ValueId(self.0.to_native() as usize))
     }
@@ -268,7 +268,8 @@ unsafe impl rkyv::Portable for ArchivedSigDecl
 where
     <alloc::vec::Vec<volar_ir_common::TypeId> as rkyv::Archive>::Archived: rkyv::Portable,
     <alloc::vec::Vec<volar_ir_common::TypeId> as rkyv::Archive>::Archived: rkyv::Portable,
-{}
+{
+}
 
 #[cfg(feature = "rkyv")]
 impl rkyv::Archive for SigDecl {
@@ -300,11 +301,12 @@ where
 }
 
 #[cfg(feature = "rkyv")]
-impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<SigDecl, D>
-    for ArchivedSigDecl
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<SigDecl, D> for ArchivedSigDecl
 where
-    <alloc::vec::Vec<volar_ir_common::TypeId> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::TypeId>, D>,
-    <alloc::vec::Vec<volar_ir_common::TypeId> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::TypeId>, D>,
+    <alloc::vec::Vec<volar_ir_common::TypeId> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::TypeId>, D>,
+    <alloc::vec::Vec<volar_ir_common::TypeId> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::TypeId>, D>,
 {
     fn deserialize(&self, deserializer: &mut D) -> Result<SigDecl, D::Error> {
         Ok(SigDecl {
@@ -327,7 +329,8 @@ pub struct Block {
 #[bytecheck(crate = rkyv::bytecheck)]
 #[repr(C)]
 pub struct ArchivedBlock {
-    pub params: <alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)> as rkyv::Archive>::Archived,
+    pub params:
+        <alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)> as rkyv::Archive>::Archived,
     pub stmts: <alloc::vec::Vec<crate::ValueId> as rkyv::Archive>::Archived,
     pub terminator: <crate::Terminator as rkyv::Archive>::Archived,
 }
@@ -343,10 +346,12 @@ pub struct BlockResolver {
 #[cfg(feature = "rkyv")]
 unsafe impl rkyv::Portable for ArchivedBlock
 where
-    <alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)> as rkyv::Archive>::Archived: rkyv::Portable,
+    <alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)> as rkyv::Archive>::Archived:
+        rkyv::Portable,
     <alloc::vec::Vec<crate::ValueId> as rkyv::Archive>::Archived: rkyv::Portable,
     <crate::Terminator as rkyv::Archive>::Archived: rkyv::Portable,
-{}
+{
+}
 
 #[cfg(feature = "rkyv")]
 impl rkyv::Archive for Block {
@@ -383,11 +388,12 @@ where
 }
 
 #[cfg(feature = "rkyv")]
-impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<Block, D>
-    for ArchivedBlock
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<Block, D> for ArchivedBlock
 where
-    <alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)>, D>,
-    <alloc::vec::Vec<crate::ValueId> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<crate::ValueId>, D>,
+    <alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<(crate::ValueId, volar_ir_common::TypeId)>, D>,
+    <alloc::vec::Vec<crate::ValueId> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<crate::ValueId>, D>,
     <crate::Terminator as rkyv::Archive>::Archived: rkyv::Deserialize<crate::Terminator, D>,
 {
     fn deserialize(&self, deserializer: &mut D) -> Result<Block, D::Error> {
@@ -449,9 +455,11 @@ where
     <alloc::vec::Vec<volar_ir_common::ActionDecl> as rkyv::Archive>::Archived: rkyv::Portable,
     <alloc::vec::Vec<crate::FuncDecl<P>> as rkyv::Archive>::Archived: rkyv::Portable,
     <alloc::vec::Vec<crate::SigDecl> as rkyv::Archive>::Archived: rkyv::Portable,
-    <alloc::collections::BTreeMap<alloc::string::String, crate::FuncId> as rkyv::Archive>::Archived: rkyv::Portable,
+    <alloc::collections::BTreeMap<alloc::string::String, crate::FuncId> as rkyv::Archive>::Archived:
+        rkyv::Portable,
     <alloc::vec::Vec<volar_ir_common::PreInitSegment> as rkyv::Archive>::Archived: rkyv::Portable,
-{}
+{
+}
 
 #[cfg(feature = "rkyv")]
 impl<P: Clone + rkyv::Archive> rkyv::Archive for Module<P> {
@@ -517,13 +525,20 @@ impl<P: Clone + rkyv::Archive, D: rkyv::rancor::Fallible + ?Sized> rkyv::Deseria
     for ArchivedModule<P>
 where
     <crate::PointerWidth as rkyv::Archive>::Archived: rkyv::Deserialize<crate::PointerWidth, D>,
-    <volar_ir_common::TypeTable as rkyv::Archive>::Archived: rkyv::Deserialize<volar_ir_common::TypeTable, D>,
-    <alloc::vec::Vec<volar_ir_common::OracleDecl> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::OracleDecl>, D>,
-    <alloc::vec::Vec<volar_ir_common::ActionDecl> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::ActionDecl>, D>,
-    <alloc::vec::Vec<crate::FuncDecl<P>> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<crate::FuncDecl<P>>, D>,
-    <alloc::vec::Vec<crate::SigDecl> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<crate::SigDecl>, D>,
-    <alloc::collections::BTreeMap<alloc::string::String, crate::FuncId> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::collections::BTreeMap<alloc::string::String, crate::FuncId>, D>,
-    <alloc::vec::Vec<volar_ir_common::PreInitSegment> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::PreInitSegment>, D>,
+    <volar_ir_common::TypeTable as rkyv::Archive>::Archived:
+        rkyv::Deserialize<volar_ir_common::TypeTable, D>,
+    <alloc::vec::Vec<volar_ir_common::OracleDecl> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::OracleDecl>, D>,
+    <alloc::vec::Vec<volar_ir_common::ActionDecl> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::ActionDecl>, D>,
+    <alloc::vec::Vec<crate::FuncDecl<P>> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<crate::FuncDecl<P>>, D>,
+    <alloc::vec::Vec<crate::SigDecl> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<crate::SigDecl>, D>,
+    <alloc::collections::BTreeMap<alloc::string::String, crate::FuncId> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::collections::BTreeMap<alloc::string::String, crate::FuncId>, D>,
+    <alloc::vec::Vec<volar_ir_common::PreInitSegment> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::PreInitSegment>, D>,
 {
     fn deserialize(&self, deserializer: &mut D) -> Result<Module<P>, D::Error> {
         Ok(Module {
@@ -555,7 +570,8 @@ pub struct FuncBody<P: Clone = ()> {
 pub struct ArchivedFuncBody<P: Clone + rkyv::Archive = ()> {
     pub sig: <crate::SigId as rkyv::Archive>::Archived,
     pub blocks: <alloc::vec::Vec<crate::Block> as rkyv::Archive>::Archived,
-    pub values: <alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>> as rkyv::Archive>::Archived,
+    pub values:
+        <alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>> as rkyv::Archive>::Archived,
     pub entry: <crate::BlockId as rkyv::Archive>::Archived,
 }
 
@@ -573,9 +589,11 @@ unsafe impl<P: Clone + rkyv::Archive> rkyv::Portable for ArchivedFuncBody<P>
 where
     <crate::SigId as rkyv::Archive>::Archived: rkyv::Portable,
     <alloc::vec::Vec<crate::Block> as rkyv::Archive>::Archived: rkyv::Portable,
-    <alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>> as rkyv::Archive>::Archived: rkyv::Portable,
+    <alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>> as rkyv::Archive>::Archived:
+        rkyv::Portable,
     <crate::BlockId as rkyv::Archive>::Archived: rkyv::Portable,
-{}
+{
+}
 
 #[cfg(feature = "rkyv")]
 impl<P: Clone + rkyv::Archive> rkyv::Archive for FuncBody<P> {
@@ -599,7 +617,8 @@ impl<P: Clone + rkyv::Archive> rkyv::Archive for FuncBody<P> {
 }
 
 #[cfg(feature = "rkyv")]
-impl<P: Clone + rkyv::Archive, S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S> for FuncBody<P>
+impl<P: Clone + rkyv::Archive, S: rkyv::rancor::Fallible + ?Sized> rkyv::Serialize<S>
+    for FuncBody<P>
 where
     crate::SigId: rkyv::Serialize<S>,
     alloc::vec::Vec<crate::Block>: rkyv::Serialize<S>,
@@ -621,8 +640,10 @@ impl<P: Clone + rkyv::Archive, D: rkyv::rancor::Fallible + ?Sized> rkyv::Deseria
     for ArchivedFuncBody<P>
 where
     <crate::SigId as rkyv::Archive>::Archived: rkyv::Deserialize<crate::SigId, D>,
-    <alloc::vec::Vec<crate::Block> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<crate::Block>, D>,
-    <alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>>, D>,
+    <alloc::vec::Vec<crate::Block> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<crate::Block>, D>,
+    <alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<alloc::vec::Vec<volar_ir_common::Node<crate::Value, P>>, D>,
     <crate::BlockId as rkyv::Archive>::Archived: rkyv::Deserialize<crate::BlockId, D>,
 {
     fn deserialize(&self, deserializer: &mut D) -> Result<FuncBody<P>, D::Error> {
@@ -667,7 +688,8 @@ where
     <crate::BlockId as rkyv::Archive>::Archived: rkyv::Portable,
     <alloc::vec::Vec<V> as rkyv::Archive>::Archived: rkyv::Portable,
     <core::option::Option<volar_ir_common::ReentryHint> as rkyv::Archive>::Archived: rkyv::Portable,
-{}
+{
+}
 
 #[cfg(feature = "rkyv")]
 impl<V: rkyv::Archive> rkyv::Archive for Target<V> {
@@ -709,7 +731,8 @@ impl<V: rkyv::Archive, D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<Tar
 where
     <crate::BlockId as rkyv::Archive>::Archived: rkyv::Deserialize<crate::BlockId, D>,
     <alloc::vec::Vec<V> as rkyv::Archive>::Archived: rkyv::Deserialize<alloc::vec::Vec<V>, D>,
-    <core::option::Option<volar_ir_common::ReentryHint> as rkyv::Archive>::Archived: rkyv::Deserialize<core::option::Option<volar_ir_common::ReentryHint>, D>,
+    <core::option::Option<volar_ir_common::ReentryHint> as rkyv::Archive>::Archived:
+        rkyv::Deserialize<core::option::Option<volar_ir_common::ReentryHint>, D>,
 {
     fn deserialize(&self, deserializer: &mut D) -> Result<Target<V>, D::Error> {
         Ok(Target {
@@ -719,4 +742,3 @@ where
         })
     }
 }
-

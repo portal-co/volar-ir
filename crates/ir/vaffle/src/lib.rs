@@ -1,9 +1,7 @@
 #![no_std]
 
 use alloc::{string::String, vec::Vec};
-use volar_ir_common::{
-    Stmt, StorageId, TypeId,
-};
+use volar_ir_common::{Stmt, StorageId, TypeId};
 
 extern crate alloc;
 
