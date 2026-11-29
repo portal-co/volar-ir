@@ -2373,6 +2373,7 @@ dependencies = [
  "inkwell",
  "pool-alloc",
  "vaffle",
+ "volar-circuit-interop",
  "volar-fuzz",
  "volar-ir",
  "volar-ir-common",
