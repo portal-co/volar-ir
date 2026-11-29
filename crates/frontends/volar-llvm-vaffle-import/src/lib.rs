@@ -2055,6 +2055,16 @@ impl<'ctx> Importer<'ctx> {
             // Declaration only; already recorded as FuncDecl::Import above.
             return Ok(vec![]);
         }
+        if matches!(self.funcs[id.0], FuncDecl::Body(_)) {
+            // Already imported (a later stage's worklist re-walks the
+            // transitive closure and re-hits earlier stages' bodies; the
+            // per-stage `done` set cannot see them). The callees were
+            // already worklisted by the earlier import, so returning no
+            // new work is correct — but only if this is a re-entry with
+            // the SAME provenance: func_id already returned the same id
+            // for the same key, so it is.
+            return Ok(vec![]);
+        }
 
         let blocks: Vec<LlvmBlock<'ctx>> = f.get_basic_blocks();
         let mut fctx = FuncCtx::new(self.bit_tid, blocks.len());
