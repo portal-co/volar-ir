@@ -158,11 +158,14 @@ fn main() {
     // artifact; here we assert the shape contract (single self-looping
     // block) and measure.
     let mov_started = std::time::Instant::now();
-    let step = volar_ir_passes::movfuscate::movfuscate_ir_with_control_provenance(
-        &ir, &mut ir_types, &(),
-    );
+    let step =
+        volar_ir_passes::movfuscate::movfuscate_ir_with_control_provenance(&ir, &mut ir_types, &());
     let step_stmts: usize = step.blocks.iter().map(|b| b.stmts.len()).sum();
-    assert_eq!(step.blocks.len(), 1, "movfuscate must produce a single step block");
+    assert_eq!(
+        step.blocks.len(),
+        1,
+        "movfuscate must produce a single step block"
+    );
     use volar_ir::ir::{IRBlockId, IRBlockTargetId, IRTerminator};
     // The step block's exit is a JumpCond: the halt/continue branch —
     // then_target = Return (program done), else_target = Block(0) (the
@@ -191,13 +194,47 @@ fn main() {
             IRBlockTargetId::Block(IRBlockId(0)) | IRBlockTargetId::Return => {}
             other => panic!("step block must self-loop or return, got {other:?}"),
         },
-        other => panic!(
-            "step block must end in JumpCond (halt/continue) or Jmp, got {other:?}"
-        ),
+        other => panic!("step block must end in JumpCond (halt/continue) or Jmp, got {other:?}"),
     }
     eprintln!(
         "movfuscate OK in {:?}: 1 step block, {step_stmts} step-circuit stmts",
         mov_started.elapsed()
+    );
+
+    // Boolar + circuit lowering: the step circuit to a boolean circuit.
+    // Unroll limit is budgeted (each unrolled step replicates the block's
+    // gates); a small budget proves the shape without exploding the gate
+    // count on an 8.5K-stmt block.
+    let bl_started = std::time::Instant::now();
+    let boolar = volar_ir_passes::lower_ir_to_boolar::lower_ir_to_boolar(&step, &ir_types);
+    let bl_stmts: usize = boolar.blocks.iter().map(|b| b.stmts.len()).sum();
+    eprintln!(
+        "boolar OK in {:?}: {} block(s), {bl_stmts} boolar stmts",
+        bl_started.elapsed(),
+        boolar.blocks.len()
+    );
+    let bit_ty = ir_types
+        .0
+        .iter()
+        .position(|t| {
+            matches!(
+                t,
+                volar_ir_common::IrType::Primitive(volar_ir_common::Type::Bit)
+            )
+        })
+        .map(|i| volar_ir::ir::IRTypeId(i as u32))
+        .expect("Bit interned");
+    let circ = volar_ir_passes::lower_to_circuit::lower_to_circuit_ir_with_control_provenance(
+        &step,
+        &bit_ty,
+        1,
+        volar_ir_passes::lower_to_circuit::LoweringMode::WithTerminationFlag,
+        &(),
+    );
+    let circ_stmts: usize = circ.blocks.iter().map(|b| b.stmts.len()).sum();
+    eprintln!(
+        "circuit OK: {} block(s), {circ_stmts} circuit stmts",
+        circ.blocks.len()
     );
     eprintln!("staged pipeline TOTAL {:?}", started.elapsed());
 }
