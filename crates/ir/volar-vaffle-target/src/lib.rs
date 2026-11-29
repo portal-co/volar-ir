@@ -19,6 +19,7 @@ pub mod import_config;
 pub mod lower_to_ir;
 #[cfg(feature = "lazy-ir-plan")]
 pub mod plan;
+pub mod streamed;
 pub mod target;
 pub mod vaffle_regions;
 pub mod vaffle_ssa;
@@ -35,6 +36,7 @@ pub use lower_to_ir::{
     lower_vaffle_to_ir_with_control_provenance,
     lower_vaffle_to_ir_with_inlining,
 };
+pub use streamed::StreamedLowerer;
 pub use target::{VaffleBlock, VaffleTarget, VaffleValue};
 pub use vc::{
     VcArg, VcArtifact, VcConfig, VcMemReveal, VcMemWrite, VcProtection, VcSideHandler,

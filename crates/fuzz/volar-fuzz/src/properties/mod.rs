@@ -5,4 +5,5 @@ pub mod gadgets_typed;
 pub mod ir_passes;
 pub mod opt;
 pub mod reversible;
+pub mod streamed_lower;
 pub mod virt;

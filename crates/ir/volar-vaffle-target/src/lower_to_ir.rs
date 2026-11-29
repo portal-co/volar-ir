@@ -510,12 +510,17 @@ pub(crate) struct LowerCtx<'m, P: Clone = ()> {
     /// call from an earlier function can't see that a later function's own
     /// reserved entry-block slot still sits unfilled ahead of it.
     total_blocks: usize,
+    /// Streamed mode: the module-uniform SP step (see
+    /// [`StreamedLowerer`]'s doc). The whole-module paths derive it via
+    /// `compute_sp_step` from the resident module; a streamed caller
+    /// supplies it at construction because the module fills incrementally.
+    stream_sp_step: u128,
     /// Dynamic-allocation mode (persistent-incremental lowering): block ids
     /// are assigned as functions lower instead of being pre-planned, so all
     /// ids are absolute and final at emission (continuation `Const`s and
     /// intra-function targets never need rebasing). Unknown callees record
     /// pending edges instead of targeting pre-planned abort slots.
-    dyn_alloc: bool,
+    pub(crate) dyn_alloc: bool,
     /// Dynamic mode, per lowered function: vaffle block index -> IR id of
     /// the block's FIRST piece (call splitting gives a block one piece per
     /// `Value::Call` plus one for the terminator). Reset per function.
@@ -658,13 +663,14 @@ impl<'m, P: Clone> LowerCtx<'m, P> {
             vaffle_ir_first: Vec::new(),
             pending_call_edges: Vec::new(),
             import_sink_ids: BTreeMap::new(),
+            stream_sp_step: 1 << 20,
             pre_init,
             spill_trace: Vec::new(),
             control_prov: None,
         }
     }
 
-    fn new_with_control_provenance(module: &'m mut Module<P>, control_prov: P) -> Self {
+    pub(crate) fn new_with_control_provenance(module: &'m mut Module<P>, control_prov: P) -> Self {
         let mut ctx = Self::new(module);
         ctx.control_prov = Some(control_prov);
         ctx
@@ -1117,6 +1123,167 @@ impl<'m, P: Clone> LowerCtx<'m, P> {
             };
             self.func_info.push(info);
         }
+    }
+
+    /// Body layout arithmetic mirroring `plan_functions`' Body arm, with the
+    /// SSA'd body's facts supplied by the throwaway pre-pass instead of read
+    /// from a resident body. `param_bits` is unused here (n_params already
+    /// carries the entry-param bit width).
+    ///
+    /// Streamed-mode counterpart of `plan_functions_dynamic` for ONE
+    /// function: the caller supplies this body's SSA facts (n_values = the
+    /// SSA'd value count → spill words; n_entry_param_bits = the entry
+    /// block's param bit width after SP threading). The facts come from a
+    /// throwaway SSA of the body, exactly as Phase A computes them.
+    fn plan_one_function_dynamic(&mut self, n_values: usize, n_entry_param_bits: usize) {
+        // The function occupies the NEXT func_info slot; its sig is the
+        // module's at the same index (funcs and func_info are index-
+        // aligned by construction — every feeder appends one FuncDecl
+        // before registering it).
+        let fi = self.func_info.len();
+        let sig_id = match &self.module.funcs[fi] {
+            FuncDecl::Body(b) => b.sig,
+            FuncDecl::Import { sig, .. } => *sig,
+            _ => SigId(0),
+        };
+        let sig = &self.module.sigs[sig_id.0];
+        let param_bits: usize = sig
+            .params
+            .iter()
+            .map(|&vtid| ir_type_bit_width(&self.types, self.type_map[vtid.0 as usize]))
+            .sum();
+        let ret_bits: usize = sig
+            .results
+            .iter()
+            .map(|&vtid| ir_type_bit_width(&self.types, self.type_map[vtid.0 as usize]))
+            .sum();
+        let is_body = matches!(self.module.funcs[fi], FuncDecl::Body(_));
+        let info = if is_body {
+            self.body_func_info_dynamic(n_entry_param_bits, n_values, ret_bits)
+        } else {
+            self.import_func_info(param_bits, ret_bits, None)
+        };
+        self.func_info.push(info);
+    }
+
+    /// Streamed mode: set the entry function index and module-uniform
+    /// `sp_step` (which the whole-module paths derive via
+    /// `compute_sp_step` from the resident module — a streamed caller
+    /// supplies it, since the module fills incrementally). Must run before
+    /// any registration.
+    pub(crate) fn stream_set_entry(&mut self, entry_fi: usize, sp_step: u128) {
+        self.entry_fi = entry_fi;
+        self.stream_sp_step = sp_step;
+    }
+
+    /// Streamed mode: register a function's layout from a BODY — compute
+    /// its SSA facts via a throwaway SSA (the same arithmetic Phase A of
+    /// `plan_functions_dynamic` runs per function), then append/upgrade
+    /// its `func_info`. `sp_step` is the streamed module-uniform step.
+    pub(crate) fn stream_register_body(&mut self, fi: usize, sp_step: u128) {
+        // Facts from a throwaway SSA of the body (mirrors Phase A). The
+        // body is TAKEN for the throwaway pass and RESTORED after — the
+        // facts pass must not consume it (the later `feed` needs the real
+        // body; a taken-and-not-restored body leaves a placeholder and
+        // the function silently never lowers).
+        let Some(body) = self.take_body(fi) else {
+            // Not a Body (already lowered to a placeholder, or an
+            // import): nothing to compute; the registration stays
+            // whatever it was.
+            return;
+        };
+        let (n_values, n_entry_param_bits) = {
+            let mut types = self.module.types.clone();
+            let bit_tid = types.bit();
+            let addr_tid = types.intern(IrType::Vec(crate::vaffle_ssa::SPILL_ADDR_BITS, bit_tid));
+            let func_sigs = crate::vaffle_ssa::module_func_sigs(&self.module.funcs);
+            let ssa = crate::vaffle_ssa::ssa_ify_function_owned(
+                self.module,
+                body.clone(),
+                &func_sigs,
+                addr_tid,
+                bit_tid,
+                sp_step,
+                fi == self.entry_fi,
+                self.entry_fi,
+            );
+            let n_values = ssa.values.len();
+            let n_entry_param_bits: usize = ssa.blocks[ssa.entry.0]
+                .params
+                .iter()
+                .map(|&(_, vtid)| ir_type_bit_width(&self.types, self.type_map[vtid.0 as usize]))
+                .sum();
+            (n_values, n_entry_param_bits)
+            // `ssa` and `types` drop here (the throwaway facts pass).
+        };
+        // Restore the taken body BEFORE any bookkeeping (the feed needs it).
+        self.restore_body(fi, body);
+        if fi < self.func_info.len() {
+            // Upgrade a declaration-only registration in place: the body
+            // layout's spill region slots after the sig-derived callee
+            // frame (the same arithmetic `body_func_info_dynamic` runs).
+            let ret_bits = self.func_info[fi].total_ret_bits;
+            let upgraded = self.body_func_info_dynamic(n_entry_param_bits, n_values, ret_bits);
+            self.func_info[fi] = upgraded;
+        } else {
+            debug_assert_eq!(fi, self.func_info.len(), "registration must be in order");
+            self.plan_one_function_dynamic(n_values, n_entry_param_bits);
+        }
+    }
+
+    /// Streamed mode: register function `fi` as a declaration-only import
+    /// (sig-derived layout, no spill region). A later
+    /// [`Self::stream_register_body`] upgrades it when the body arrives.
+    pub(crate) fn stream_register_import(&mut self, fi: usize) {
+        if fi < self.func_info.len() {
+            return; // already registered (idempotent)
+        }
+        debug_assert_eq!(fi, self.func_info.len(), "registration must be in order");
+        let sig_id = match &self.module.funcs[fi] {
+            FuncDecl::Body(b) => b.sig,
+            FuncDecl::Import { sig, .. } => *sig,
+            _ => SigId(0),
+        };
+        let sig = &self.module.sigs[sig_id.0];
+        let param_bits: usize = sig
+            .params
+            .iter()
+            .map(|&vtid| ir_type_bit_width(&self.types, self.type_map[vtid.0 as usize]))
+            .sum();
+        let ret_bits: usize = sig
+            .results
+            .iter()
+            .map(|&vtid| ir_type_bit_width(&self.types, self.type_map[vtid.0 as usize]))
+            .sum();
+        let info = self.import_func_info(param_bits, ret_bits, None);
+        self.func_info.push(info);
+    }
+
+    /// Streamed mode: lower function `fi`'s body (which must already be
+    /// registered, and must still be in the module — the
+    /// `take_body`/`restore_body` protocol). Reuses `lower_one_dynamic`'s
+    /// exact SSA+lower+drop sequence.
+    pub(crate) fn stream_feed(&mut self, fi: usize) {
+        debug_assert!(fi < self.func_info.len(), "feed before register");
+        let entry_fi = self.entry_fi;
+        self.lower_one_dynamic(fi, entry_fi);
+    }
+
+    /// Streamed mode: publish the module trampoline + exit block. Needs
+    /// `func_info[0]` (the ENTRY function's layout) to exist, so the
+    /// entry function must be registered (and, for provenance, still
+    /// present in the module) when this runs.
+    pub(crate) fn stream_emit_scaffold(&mut self) {
+        self.emit_entry_and_exit();
+    }
+
+    /// Streamed mode: resolve every pending call edge (call sites whose
+    /// callee lowered after the edge was recorded) and append accumulated
+    /// extra blocks. Runs once, at finish.
+    pub(crate) fn stream_resolve_and_finish(mut self) -> (IRBlocks<P>, IRTypes) {
+        self.resolve_pending_call_edges();
+        self.append_extra_blocks();
+        self.finish()
     }
 
     /// Body layout arithmetic mirroring `plan_functions`' Body arm, with the
