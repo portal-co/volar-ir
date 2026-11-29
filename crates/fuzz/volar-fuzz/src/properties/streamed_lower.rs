@@ -35,7 +35,7 @@ fn packed_inputs(inputs: &[Vec<bool>]) -> Vec<Vec<bool>> {
 /// order — the entry lowers last, the exact opposite of the whole-module
 /// path's lowering order — so caller-before-callee edges pend and resolve
 /// at finish).
-fn streamed_lower(
+pub(crate) fn streamed_lower(
     module: &mut vaffle::Module,
 ) -> (volar_ir::ir::IRBlocks, volar_ir::ir::IRTypes) {
     // Snapshot the body/import flags BEFORE the lowerer's &mut borrow.
@@ -44,10 +44,7 @@ fn streamed_lower(
         .iter()
         .map(|f| matches!(f, vaffle::FuncDecl::Body(_)))
         .collect();
-    let entry_fi = is_body
-        .iter()
-        .position(|&b| b)
-        .unwrap_or(0);
+    let entry_fi = is_body.iter().position(|&b| b).unwrap_or(0);
     let n_funcs = module.funcs.len();
     // sp_step: module-uniform, generous (the whole-module path computes it
     // from the max value count; 1<<24 covers any generated function's

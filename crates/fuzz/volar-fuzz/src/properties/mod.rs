@@ -6,4 +6,5 @@ pub mod ir_passes;
 pub mod opt;
 pub mod reversible;
 pub mod streamed_lower;
+pub mod streamed_movfuscate;
 pub mod virt;

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6b61477ee60dac55f1573e20222d9a503806b4ea5bf1e277c2960970940b49b8 # shrinks to (module, func_id, inputs) = (Module { pointer_width: Bits64, types: TypeTable([]), oracles: [], actions: [], funcs: [Body(FuncBody { sig: SigId(0), blocks: [Block { params: [], stmts: [], terminator: Return { values: [] } }], values: [], entry: BlockId(0) })], sigs: [SigDecl { params: [], results: [] }], exports: {}, pre_init: [] }, FuncId(0), [])
+cc 38ef1b457d94fda48445bf709bf8f776b984e3539de3f910792e4e5d4b57ec3b # shrinks to (module, _func_id, _inputs) = (Module { pointer_width: Bits64, types: TypeTable([]), oracles: [], actions: [], funcs: [Body(FuncBody { sig: SigId(0), blocks: [Block { params: [], stmts: [], terminator: Return { values: [] } }], values: [], entry: BlockId(0) })], sigs: [SigDecl { params: [], results: [] }], exports: {}, pre_init: [] }, FuncId(0), [])

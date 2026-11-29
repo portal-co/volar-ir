@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 791741437e165d34557691c90616d71368e8a57d9505e14c3303f4e0b6df55f7 # shrinks to (mut module, _func_id, _inputs) = (Module { pointer_width: Bits64, types: TypeTable([]), oracles: [], actions: [], funcs: [Body(FuncBody { sig: SigId(0), blocks: [Block { params: [], stmts: [], terminator: Return { values: [] } }], values: [], entry: BlockId(0) })], sigs: [SigDecl { params: [], results: [] }], exports: {}, pre_init: [] }, FuncId(0), [])
