@@ -66,7 +66,7 @@ use inkwell::llvm_sys::core::{
 };
 use inkwell::llvm_sys::{LLVMOpcode, LLVMTypeKind};
 use inkwell::module::Module as LlvmModule;
-use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
+use inkwell::types::{AnyTypeEnum, BasicMetadataTypeEnum, BasicTypeEnum};
 use inkwell::values::{
     AnyValue, AnyValueEnum, AsValueRef, BasicValueEnum, CallSiteValue, FunctionValue,
     InstructionOpcode, InstructionValue, IntValue, PhiValue, PointerValue,
@@ -2058,13 +2058,67 @@ impl<'ctx> Importer<'ctx> {
         if matches!(self.funcs[id.0], FuncDecl::Body(_)) {
             // Already imported (a later stage's worklist re-walks the
             // transitive closure and re-hits earlier stages' bodies; the
-            // per-stage `done` set cannot see them). The callees were
-            // already worklisted by the earlier import, so returning no
-            // new work is correct — but only if this is a re-entry with
-            // the SAME provenance: func_id already returned the same id
-            // for the same key, so it is.
-            return Ok(vec![]);
+            // per-stage `done` set cannot see them). Returning no NEW
+            // body work is correct — but the callees must still be
+            // re-worklisted: an earlier pass's walk may have ABORTED
+            // mid-closure (the word-freeze retry loop fails the whole
+            // stage on a word violation and retries with a grown taint
+            // set), losing that pass's pending `called` items with the
+            // aborted closure. Re-derive this function's direct callees
+            // from its LLVM call sites; the worklist's done-set dedupes
+            // the re-pushes. Callees whose bodies already imported are
+            // no-ops on pop; callees still sitting as Import
+            // declarations get their bodies imported here.
+            let mut recalled: Vec<(FunctionValue<'ctx>, Vec<Prov>)> = Vec::new();
+            for bb in f.get_basic_blocks() {
+                for instr in bb.get_instructions() {
+                    if instr.get_opcode() != InstructionOpcode::Call {
+                        continue;
+                    }
+                    let Ok(call) = CallSiteValue::try_from(instr) else {
+                        continue;
+                    };
+                    let Some(callee) = call.get_called_fn_value() else {
+                        // Indirect call: translate_indirect_call's
+                        // candidate set was already worklisted during the
+                        // body import; re-deriving it needs the full
+                        // translation context, so leave it to the body's
+                        // own (already-completed) import.
+                        continue;
+                    };
+                    if callee.get_first_basic_block().is_none() {
+                        continue;
+                    }
+                    // Argument provenance at THIS site: the same
+                    // classification the body import used, re-derived
+                    // cheaply. The func_id dedup means re-pushing a
+                    // (callee, prov) pair that already imported is a
+                    // no-op pop; a pair that failed import last pass
+                    // gets its body retried now.
+                    let prov: Vec<Prov> = callee
+                        .get_params()
+                        .iter()
+                        .map(|_| Prov::Any)
+                        .collect();
+                    // Re-derive the exact (callee, prov) keys the body
+                    // import used by consulting the intern map: any
+                    // (callee_ptr, prov) key that maps to an existing
+                    // FuncId is re-pushed verbatim (dedup makes it
+                    // harmless); a callee with NO interned key was never
+                    // called from here with that prov, so pushing it
+                    // with all-Any would import a spurious
+                    // specialization — skip those.
+                    for (ptr, prov_v) in self.func_ids.keys() {
+                        if *ptr == callee.as_global_value().as_pointer_value() {
+                            recalled.push((callee, prov_v.clone()));
+                        }
+                    }
+                    let _ = &prov;
+                }
+            }
+            return Ok(recalled);
         }
+        // Below here the function has NOT been imported yet (decl only).
 
         let blocks: Vec<LlvmBlock<'ctx>> = f.get_basic_blocks();
         let mut fctx = FuncCtx::new(self.bit_tid, blocks.len());
@@ -3606,6 +3660,29 @@ impl<'ctx> Importer<'ctx> {
                     fctx.aggregate_fields
                         .insert(instr.as_any_value_enum(), fields);
                     None
+                } else if callee_name.starts_with("llvm.uadd.sat.i") {
+                    // Saturating unsigned add: add then clamp overflow to
+                    // all-ones.
+                    self.translate_uadd_sat(fctx, instr)?;
+                    None
+                } else if callee_name.starts_with("llvm.bswap.i") {
+                    // Byte-swap: reverse the operand's 8-bit groups.
+                    self.translate_bswap(fctx, instr)?;
+                    None
+                } else if callee_name.starts_with("llvm.umax.i") {
+                    // Unsigned max: MUX on the unsigned-lt comparison.
+                    self.translate_umax(fctx, instr)?;
+                    None
+                } else if callee_name.starts_with("llvm.ctpop.i") {
+                    // Population count: sum the operand's bits (a plain
+                    // bit-adder tree over the iN operand's bits).
+                    self.translate_ctpop(fctx, instr)?;
+                    None
+                } else if callee_name.starts_with("llvm.usub.sat.i") {
+                    // Saturating unsigned subtract: sub then clamp
+                    // underflow to zero (when a < b, result = 0).
+                    self.translate_usub_sat(fctx, instr)?;
+                    None
                 } else if callee_name == aes_extern::LLVM_SYMBOL {
                     // Circuit extern: `__portal_aes128_encrypt_block`
                     // lowers to an IR-level `Stmt::OracleCall`, never a
@@ -4868,6 +4945,167 @@ impl<'ctx> Importer<'ctx> {
     /// never materialized as first-class aggregate values: the result and its
     /// overflow bit are kept under the call instruction until an
     /// `extractvalue` projects one of them.
+    /// `llvm.ctpop.iN`: population count of the single integer operand —
+    /// a folding bit-adder tree over the operand's bits.
+    fn translate_ctpop(
+        &mut self,
+        fctx: &mut FuncCtx<'ctx>,
+        instr: InstructionValue<'ctx>,
+    ) -> IResult<()> {
+        let a = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 0) })
+        })?;
+        let cur = fctx.current;
+        let mut c = Ctx { fctx, bit_tid: self.bit_tid, block: cur };
+        // Each operand bit contributes {0,1}; pairwise-add down to one
+        // wide value (the result width fits ceil(log2(n))+1 bits; the
+        // declared result type zero-extends, so extra width is harmless as
+        // long as we truncate/pad to the instruction type's width).
+        let mut widths: Vec<Bits> =
+            a.iter().map(|&bit| vec![bit]).collect();
+        while widths.len() > 1 {
+            let mut next = Vec::with_capacity(widths.len().div_ceil(2));
+            for pair in widths.chunks(2) {
+                if pair.len() == 2 {
+                    next.push(circuits::bc_add(&mut c, &pair[0], &pair[1], false));
+                } else {
+                    next.push(pair[0].clone());
+                }
+            }
+            widths = next;
+        }
+        let sum = widths.into_iter().next().unwrap_or_else(|| vec![c.bc_const(false)]);
+        let w = match instr.get_type() {
+            AnyTypeEnum::IntType(it) => it.get_bit_width() as usize,
+            _ => {
+                return Err(ImportError::Unsupported(
+                    "ctpop result must be an integer".into(),
+                ))
+            }
+        };
+        let mut bits = sum;
+        bits.resize(w, c.bc_const(false));
+        self.cache_put(fctx, instr.as_any_value_enum(), bits);
+        Ok(())
+    }
+
+    /// `llvm.uadd.sat.iN`: saturating unsigned add — `a + b` clamped at
+    /// all-ones (overflow when the add wraps yields 2^N - 1).
+    fn translate_uadd_sat(
+        &mut self,
+        fctx: &mut FuncCtx<'ctx>,
+        instr: InstructionValue<'ctx>,
+    ) -> IResult<()> {
+        let a = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 0) })
+        })?;
+        let b = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 1) })
+        })?;
+        let cur = fctx.current;
+        let mut c = Ctx { fctx, bit_tid: self.bit_tid, block: cur };
+        let sum = circuits::bc_add(&mut c, &a, &b, false);
+        // Overflow iff sum < a (unsigned wrap).
+        let overflow = circuits::bc_ult(&mut c, &sum, &a);
+        let not_overflow = c.bc_not(overflow);
+        let one = c.bc_const(true);
+        let sat_bit = c.bc_and(one, overflow); // the all-ones clamp bit
+        let result: Bits = sum
+            .iter()
+            .map(|&bit| {
+                let masked = c.bc_and(bit, not_overflow);
+                c.bc_or(masked, sat_bit)
+            })
+            .collect();
+        self.cache_put(fctx, instr.as_any_value_enum(), result);
+        Ok(())
+    }
+
+    /// `llvm.bswap.iN`: byte-swap — reverse the operand's 8-bit groups.
+    fn translate_bswap(
+        &mut self,
+        fctx: &mut FuncCtx<'ctx>,
+        instr: InstructionValue<'ctx>,
+    ) -> IResult<()> {
+        let a = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 0) })
+        })?;
+        let cur = fctx.current;
+        let mut c = Ctx { fctx, bit_tid: self.bit_tid, block: cur };
+        let n = a.len();
+        if n % 8 != 0 {
+            return Err(ImportError::Unsupported("bswap on a non-byte-multiple width".into()));
+        }
+        let mut result: Bits = Vec::with_capacity(n);
+        // Reverse byte order; bits within each byte keep LSB-first order.
+        for byte in (0..n / 8).rev() {
+            for bit in 0..8 {
+                result.push(a[byte * 8 + bit]);
+            }
+        }
+        let _ = &mut c;
+        self.cache_put(fctx, instr.as_any_value_enum(), result);
+        Ok(())
+    }
+
+    /// `llvm.umax.iN`: unsigned maximum — MUX on the unsigned-lt compare.
+    fn translate_umax(
+        &mut self,
+        fctx: &mut FuncCtx<'ctx>,
+        instr: InstructionValue<'ctx>,
+    ) -> IResult<()> {
+        let a = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 0) })
+        })?;
+        let b = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 1) })
+        })?;
+        let cur = fctx.current;
+        let mut c = Ctx { fctx, bit_tid: self.bit_tid, block: cur };
+        let a_lt = circuits::bc_ult(&mut c, &a, &b);
+        let not_lt = c.bc_not(a_lt);
+        // result[i] = a_lt ? b[i] : a[i].
+        let result: Bits = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&av, &bv)| {
+                let a_sel = c.bc_and(av, not_lt);
+                let b_sel = c.bc_and(bv, a_lt);
+                c.bc_or(a_sel, b_sel)
+            })
+            .collect();
+        self.cache_put(fctx, instr.as_any_value_enum(), result);
+        Ok(())
+    }
+
+    /// `llvm.usub.sat.iN`: saturating unsigned subtract — `a - b` clamped
+    /// at zero (underflow when `a < b` yields 0).
+    fn translate_usub_sat(
+        &mut self,
+        fctx: &mut FuncCtx<'ctx>,
+        instr: InstructionValue<'ctx>,
+    ) -> IResult<()> {
+        let a = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 0) })
+        })?;
+        let b = self.value_bits(fctx, unsafe {
+            BasicValueEnum::new(unsafe { LLVMGetOperand(instr.as_value_ref(), 1) })
+        })?;
+        let cur = fctx.current;
+        let mut c = Ctx { fctx, bit_tid: self.bit_tid, block: cur };
+        let sub = circuits::bc_sub(&mut c, &a, &b);
+        // Underflow iff a < b (unsigned): pick 0 there.
+        let underflow = circuits::bc_ult(&mut c, &a, &b);
+        // MUX per bit: result[i] = underflow ? 0 : sub[i].
+        let not_underflow = c.bc_not(underflow);
+        let result: Bits = sub
+            .iter()
+            .map(|&bit| c.bc_and(bit, not_underflow))
+            .collect();
+        self.cache_put(fctx, instr.as_any_value_enum(), result);
+        Ok(())
+    }
+
     fn translate_overflow_intrinsic(
         &mut self,
         fctx: &mut FuncCtx<'ctx>,
